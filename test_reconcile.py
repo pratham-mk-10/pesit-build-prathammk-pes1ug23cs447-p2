@@ -1,52 +1,135 @@
-"""Unit tests for the Rider COD reconciliation engine."""
+"""Tests for the COD reconciliation engine (phase 3)."""
 
-from reconcile import parse_amount, reconcile
+from reconcile import (
+    DUPLICATE, INVALID_AMOUNT, NEGATIVE_AMOUNT, NOT_COLLECTED, OVER, SHORT,
+    UNKNOWN_SHIPMENT, WRONG_RIDER, CollectionRecord, parse_amount,
+    reconcile, reconcile_data,
+)
 
 
-def test_parse_amount_handles_commas_and_negatives():
-    assert parse_amount('"1,250"'.strip('"')) == 1250.0
+def C(rider, sid, amt, mode="CASH", at="2026-12-05 10:00"):
+    return CollectionRecord(rider, sid, parse_amount(amt), mode, at, str(amt))
+
+
+def run(expected, cols):
+    return {r.rider_id: r for r in reconcile_data(expected, cols)}
+
+
+def reasons(report):
+    return {(m.shipment_id, m.reason) for m in report.mismatches}
+
+
+# ---- parse_amount ---------------------------------------------------------
+def test_parse_amount():
     assert parse_amount("1,250") == 1250.0
     assert parse_amount("-200") == -200.0
-    assert parse_amount("0") == 0.0
+    assert parse_amount(" 0 ") == 0.0
+    assert parse_amount("abc") is None
+    assert parse_amount("") is None
 
 
-def test_reconcile_per_rider_totals_and_mismatches():
-    reports = {r.rider_id: r for r in reconcile()}
-    assert set(reports.keys()) == {"R1", "R2", "R3", "R4", "R5"}
+# ---- single-rule unit tests ----------------------------------------------
+def test_exact_match_is_clean():
+    r = run({"S1": ("R1", 100)}, [C("R1", "S1", 100)])["R1"]
+    assert (r.total_expected, r.total_collected, r.difference) == (100, 100, 0)
+    assert r.mismatches == [] and r.status == "MATCHED"
 
-    # R1: 7199 expected, 10549 collected (+3350: SF3005 duplicate + SF3022 wrong rider)
-    r1 = reports["R1"]
-    assert r1.total_expected == 7199.0
-    assert r1.total_collected == 10549.0
-    assert r1.difference == 3350.0
-    assert {m.shipment_id for m in r1.mismatches} == {"SF3005", "SF3022"}
 
-    # R2: clean match including SF3100 with 0 expected
-    r2 = reports["R2"]
-    assert r2.total_expected == 5447.0
-    assert r2.total_collected == 5447.0
-    assert r2.difference == 0.0
-    assert r2.mismatches == []
-    assert r2.status == "MATCHED"
+def test_comma_amount_is_counted():
+    r = run({"S1": ("R1", 1250)}, [C("R1", "S1", "1,250")])["R1"]
+    assert r.total_collected == 1250 and r.mismatches == []
 
-    # R3: 2695 expected, 3046 collected (SF3022 missing, SF3999 unknown)
-    r3 = reports["R3"]
-    assert r3.total_expected == 2695.0
-    assert r3.total_collected == 3046.0
-    assert r3.difference == 351.0
-    assert {m.shipment_id for m in r3.mismatches} == {"SF3022", "SF3999"}
 
-    # R4: 2646 expected, 2047 collected (SF3003 shortfall, SF3023 missing, SF3007 negative+wrong rider)
-    r4 = reports["R4"]
-    assert r4.total_expected == 2646.0
-    assert r4.total_collected == 2047.0
-    assert r4.difference == -599.0
-    assert {m.shipment_id for m in r4.mismatches} == {"SF3003", "SF3007", "SF3023"}
+def test_short_and_over():
+    r = run({"S1": ("R1", 100), "S2": ("R1", 100)},
+            [C("R1", "S1", 80), C("R1", "S2", 130)])["R1"]
+    assert reasons(r) == {("S1", SHORT), ("S2", OVER)}
+    assert r.difference == 10  # -20 + 30
 
-    # R5: net difference is 0, but still has 2 mismatches (SF3009 double collection, SF3024 missing)
-    r5 = reports["R5"]
-    assert r5.total_expected == 4296.0
-    assert r5.total_collected == 4296.0
-    assert r5.difference == 0.0
-    assert r5.status == "MISMATCH (NET ZERO)"
-    assert {m.shipment_id for m in r5.mismatches} == {"SF3009", "SF3024"}
+
+def test_not_collected():
+    r = run({"S1": ("R1", 100)}, [])["R1"]
+    assert reasons(r) == {("S1", NOT_COLLECTED)} and r.difference == -100
+
+
+def test_zero_expected_uncollected_is_fine():
+    r = run({"S1": ("R1", 0)}, [])["R1"]
+    assert r.mismatches == []
+
+
+def test_duplicate_counted_once_earliest_wins():
+    r = run({"S1": ("R1", 100)},
+            [C("R1", "S1", 100, at="2026-12-05 12:00"),
+             C("R1", "S1", 100, at="2026-12-05 09:00")])["R1"]
+    assert r.total_collected == 100 and reasons(r) == {("S1", DUPLICATE)}
+    assert r.uncounted_amount == 100
+
+
+def test_negative_not_counted():
+    r = run({"S1": ("R1", 100)}, [C("R1", "S1", 100), C("R1", "S1", -50)])["R1"]
+    assert r.total_collected == 100
+    assert ("S1", NEGATIVE_AMOUNT) in reasons(r)
+
+
+def test_wrong_rider_counts_for_nobody():
+    out = run({"S1": ("R1", 100)}, [C("R2", "S1", 100)])
+    assert out["R1"].total_collected == 0
+    assert reasons(out["R1"]) == {("S1", NOT_COLLECTED)}
+    assert out["R2"].total_collected == 0
+    assert reasons(out["R2"]) == {("S1", WRONG_RIDER)}
+
+
+def test_unknown_shipment():
+    out = run({"S1": ("R1", 100)}, [C("R1", "S1", 100), C("R1", "X9", 650)])
+    assert out["R1"].total_collected == 100 and out["R1"].difference == 0
+    assert ("X9", UNKNOWN_SHIPMENT) in reasons(out["R1"])
+
+
+def test_garbage_amount_does_not_crash():
+    r = run({"S1": ("R1", 100)}, [C("R1", "S1", "abc")])["R1"]
+    assert ("S1", INVALID_AMOUNT) in reasons(r) and ("S1", NOT_COLLECTED) in reasons(r)
+
+
+def test_ids_case_insensitive_via_loader_normalisation():
+    # loader upper-cases; here we confirm the real files load without error
+    assert len(reconcile()) == 5
+
+
+def test_cash_upi_split():
+    r = run({"S1": ("R1", 100), "S2": ("R1", 50)},
+            [C("R1", "S1", 100, "CASH"), C("R1", "S2", 50, "UPI")])["R1"]
+    assert (r.cash_collected, r.upi_collected) == (100, 50)
+
+
+# ---- invariant on the real data -------------------------------------------
+def test_difference_equals_sum_of_shipment_gaps():
+    for r in reconcile():
+        gaps = sum(m.difference for m in r.mismatches)
+        assert abs(r.difference - gaps) < 1e-9, r.rider_id
+
+
+# ---- real data, hand-verified expectations --------------------------------
+def test_real_data_per_rider():
+    reps = {r.rider_id: r for r in reconcile()}
+    assert set(reps) == {"R1", "R2", "R3", "R4", "R5"}
+
+    r1 = reps["R1"]
+    assert (r1.total_expected, r1.total_collected, r1.difference) == (7199, 7199, 0)
+    assert reasons(r1) == {("SF3005", DUPLICATE), ("SF3022", WRONG_RIDER)}
+
+    r2 = reps["R2"]
+    assert (r2.total_expected, r2.total_collected, r2.difference) == (5447, 5447, 0)
+    assert r2.mismatches == [] and r2.status == "MATCHED"
+
+    r3 = reps["R3"]
+    assert (r3.total_expected, r3.total_collected, r3.difference) == (2695, 2396, -299)
+    assert reasons(r3) == {("SF3022", NOT_COLLECTED), ("SF3999", UNKNOWN_SHIPMENT)}
+
+    r4 = reps["R4"]
+    assert (r4.total_expected, r4.total_collected, r4.difference) == (2646, 2247, -399)
+    assert reasons(r4) == {("SF3003", SHORT), ("SF3007", NEGATIVE_AMOUNT),
+                           ("SF3023", NOT_COLLECTED)}
+
+    r5 = reps["R5"]
+    assert (r5.total_expected, r5.total_collected, r5.difference) == (4296, 3997, -299)
+    assert reasons(r5) == {("SF3009", DUPLICATE), ("SF3024", NOT_COLLECTED)}
