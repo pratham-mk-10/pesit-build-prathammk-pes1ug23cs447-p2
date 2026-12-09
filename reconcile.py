@@ -31,6 +31,7 @@ NEGATIVE_AMOUNT = "NEGATIVE_AMOUNT"
 WRONG_RIDER = "WRONG_RIDER"
 UNKNOWN_SHIPMENT = "UNKNOWN_SHIPMENT"
 INVALID_AMOUNT = "INVALID_AMOUNT"
+AMOUNT_MISMATCH = "AMOUNT_MISMATCH"  # appended to WRONG_RIDER when the amount also differs
 
 EPS = 1e-9
 
@@ -182,6 +183,7 @@ def reconcile_data(
         r.expected_shipments += 1
 
     accepted: dict[str, float] = {}  # shipment_id -> amount counted for its owner
+    misrouted: dict[str, list[tuple[str, float]]] = {}  # shipment_id -> [(other rider, amount)]
 
     # Earliest first so the earliest valid entry is the one that counts.
     for rec in sorted(collections, key=lambda c: _time_key(c.collected_at)):
@@ -206,9 +208,15 @@ def reconcile_data(
                  f"Shipment not in expected COD list; {amt:g} collected ({ctx}); not counted")
         elif expected[sid][0] != rid:
             r.uncounted_amount += amt
-            flag(rid, sid, WRONG_RIDER, None, amt, 0.0,
-                 f"Assigned to {expected[sid][0]} but collected by {rid}; "
-                 f"{amt:g} ({ctx}); not counted for either rider")
+            owner, exp_amt = expected[sid]
+            misrouted.setdefault(sid, []).append((rid, amt))
+            reason, note = WRONG_RIDER, ""
+            if abs(amt - exp_amt) > EPS:
+                reason = f"{WRONG_RIDER} + {AMOUNT_MISMATCH}"
+                note = f"; amount also differs from expected {exp_amt:g}"
+            flag(rid, sid, reason, exp_amt, amt, 0.0,
+                 f"Assigned to {owner} but collected by {rid}; "
+                 f"{amt:g} ({ctx}){note}; not counted for either rider")
         elif sid in accepted:
             r.uncounted_amount += amt
             flag(rid, sid, DUPLICATE, expected[sid][1], amt, 0.0,
@@ -225,8 +233,12 @@ def reconcile_data(
         got = accepted.get(sid)
         if got is None:
             if exp > EPS:
+                extra = ""
+                if sid in misrouted:
+                    seen = ", ".join(f"{a:g} logged by {o}" for o, a in misrouted[sid])
+                    extra = f"; instead recorded under another rider ({seen})"
                 flag(owner, sid, NOT_COLLECTED, exp, 0.0, -exp,
-                     f"Expected {exp:g}, nothing valid collected by {owner}")
+                     f"Expected {exp:g}, nothing valid collected by {owner}{extra}")
         elif got < exp - EPS:
             flag(owner, sid, SHORT, exp, got, got - exp,
                  f"Expected {exp:g}, collected {got:g} (short by {exp - got:g})")

@@ -16,7 +16,7 @@ The CSVs are read from `Docs/` (relative to the code) on every page load, so edi
 - Only valid rows count as collected, so the difference always equals the sum of the per-shipment gaps. Everything else is listed as a mismatch with a reason and is not counted:
   - `DUPLICATE`: the same shipment collected more than once by its rider. The **earliest** entry counts, later ones are flagged. I use this one label both for an exact repeat (SF3005, same time and amount) and for a re-log at a different time (SF3009, 12:56 and 19:00), because I cannot tell from the data which one is "real".
   - `NEGATIVE_AMOUNT`: a negative amount (SF3007, −200) is treated as a reversal or entry error, not cash, and is not counted. If the shipment also belongs to another rider, the detail text says so.
-  - `WRONG_RIDER`: collected by a rider other than the assigned one (SF3022, R1 vs R3). It is not counted for either rider. The assigned rider shows `NOT_COLLECTED`, and the money appears under the collecting rider's "Positive amounts logged but not counted".
+  - `WRONG_RIDER`: collected by a rider other than the assigned one (SF3022, R1 vs R3). It is not counted for either rider. If the amount also differs from the expected one (R1 logged 1250, expected 299), the reason becomes `WRONG_RIDER + AMOUNT_MISMATCH`. The assigned rider shows `NOT_COLLECTED` with a note saying which rider logged what, and the money appears under the collecting rider's "Positive amounts logged but not counted".
   - `UNKNOWN_SHIPMENT`: shipment not in the expected file (SF3999, 650). Not counted.
   - `SHORT` / `OVER`: collected differs from expected (e.g. SF3003 collected 399 vs 499). No tolerance is applied.
   - `NOT_COLLECTED`: expected amount > 0 and nothing valid collected.

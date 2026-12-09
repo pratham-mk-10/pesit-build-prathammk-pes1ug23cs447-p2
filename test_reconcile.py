@@ -1,6 +1,7 @@
 """Tests for the COD reconciliation engine (phase 3)."""
 
 from reconcile import (
+    AMOUNT_MISMATCH,
     DUPLICATE, INVALID_AMOUNT, NEGATIVE_AMOUNT, NOT_COLLECTED, OVER, SHORT,
     UNKNOWN_SHIPMENT, WRONG_RIDER, CollectionRecord, parse_amount,
     reconcile, reconcile_data,
@@ -115,7 +116,8 @@ def test_real_data_per_rider():
 
     r1 = reps["R1"]
     assert (r1.total_expected, r1.total_collected, r1.difference) == (7199, 7199, 0)
-    assert reasons(r1) == {("SF3005", DUPLICATE), ("SF3022", WRONG_RIDER)}
+    assert reasons(r1) == {("SF3005", DUPLICATE),
+                           ("SF3022", WRONG_RIDER + " + " + AMOUNT_MISMATCH)}
 
     r2 = reps["R2"]
     assert (r2.total_expected, r2.total_collected, r2.difference) == (5447, 5447, 0)
@@ -194,3 +196,11 @@ def test_page_renders_and_shows_error_page():
     from app import app
     t = app.test_client().get("/")
     assert t.status_code == 200 and b"SF3999" in t.data
+
+
+def test_wrong_rider_links_both_sides_and_flags_amount():
+    out = run({"S1": ("R1", 299)}, [C("R2", "S1", 1250)])
+    m = out["R2"].mismatches[0]
+    assert m.reason == WRONG_RIDER + " + " + AMOUNT_MISMATCH and "299" in m.details
+    d = out["R1"].mismatches[0]
+    assert d.reason == NOT_COLLECTED and "1250 logged by R2" in d.details

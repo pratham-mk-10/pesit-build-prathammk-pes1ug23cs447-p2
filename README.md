@@ -37,7 +37,7 @@ Rows that are not valid collections are listed as mismatches and not counted:
 | `SHORT` / `OVER` | Collected differs from expected |
 | `DUPLICATE` | Same shipment collected again; the earliest entry counts |
 | `NEGATIVE_AMOUNT` | Negative amount, treated as a reversal or entry error |
-| `WRONG_RIDER` | Collected by a rider other than the assigned one |
+| `WRONG_RIDER` | Collected by a rider other than the assigned one (`+ AMOUNT_MISMATCH` if the amount also differs); the assigned rider's `NOT_COLLECTED` row names who logged it |
 | `UNKNOWN_SHIPMENT` | Shipment not in the expected file |
 | `INVALID_AMOUNT` | Amount is not a number |
 
