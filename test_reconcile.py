@@ -133,3 +133,64 @@ def test_real_data_per_rider():
     r5 = reps["R5"]
     assert (r5.total_expected, r5.total_collected, r5.difference) == (4296, 3997, -299)
     assert reasons(r5) == {("SF3009", DUPLICATE), ("SF3024", NOT_COLLECTED)}
+
+
+# ---- hardening ------------------------------------------------------------
+import pytest
+from reconcile import DataError, reconcile_with_warnings
+
+
+def _write(tmp_path, exp, col):
+    e, c = tmp_path / "e.csv", tmp_path / "c.csv"
+    e.write_text(exp, encoding="utf-8")
+    c.write_text(col, encoding="utf-8")
+    return e, c
+
+
+HDR_C = "rider_id,shipment_id,amount,mode,collected_at\n"
+
+
+def test_edited_csv_is_reflected(tmp_path):
+    e, c = _write(tmp_path, "shipment_id,rider_id,expected_amount\nA1,R9,500\n",
+                  HDR_C + "R9,A1,500,CASH,2026-12-05 10:00\n")
+    reps, warns = reconcile_with_warnings(e, c)
+    assert [r.rider_id for r in reps] == ["R9"] and reps[0].difference == 0 and warns == []
+
+
+def test_duplicate_and_bad_expected_rows_warn(tmp_path):
+    e, c = _write(tmp_path,
+                  "shipment_id,rider_id,expected_amount\nA1,R1,100\nA1,R1,200\nA2,R1,xyz\n,R1,5\n",
+                  HDR_C)
+    reps, warns = reconcile_with_warnings(e, c)
+    assert len(warns) == 3
+    assert reps[0].total_expected == 200  # A1 last row 200, A2 -> 0
+
+
+def test_missing_column_and_missing_file(tmp_path):
+    e, c = _write(tmp_path, "shipment_id,rider_id\nA1,R1\n", HDR_C)
+    with pytest.raises(DataError, match="expected_amount"):
+        reconcile_with_warnings(e, c)
+    with pytest.raises(DataError):
+        reconcile_with_warnings(tmp_path / "nope.csv", c)
+
+
+def test_header_case_and_blank_ids(tmp_path):
+    e, c = _write(tmp_path, "Shipment_ID,Rider_ID,Expected_Amount\nA1,R1,100\n",
+                  HDR_C + ",,50,CASH,2026-12-05 10:00\n")
+    reps, _ = reconcile_with_warnings(e, c)
+    ids = {r.rider_id for r in reps}
+    assert "(BLANK)" in ids and "R1" in ids
+
+
+def test_duplicate_choice_uses_real_time_not_text(tmp_path):
+    # '5/12' text sorts before '10/12' wrongly; datetime parse must pick 5 Dec as earliest
+    e, c = _write(tmp_path, "shipment_id,rider_id,expected_amount\nA1,R1,100\n",
+                  HDR_C + "R1,A1,100,CASH,10/12/2026 09:00\nR1,A1,100,UPI,05/12/2026 09:00\n")
+    r = reconcile_with_warnings(e, c)[0][0]
+    assert r.upi_collected == 100 and r.cash_collected == 0
+
+
+def test_page_renders_and_shows_error_page():
+    from app import app
+    t = app.test_client().get("/")
+    assert t.status_code == 200 and b"SF3999" in t.data

@@ -14,6 +14,7 @@ per-shipment differences of the NOT_COLLECTED / SHORT / OVER mismatches.
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -86,32 +87,76 @@ class RiderReport:
         return "EXCESS" if self.difference > 0 else "SHORTAGE"
 
 
-def _read_rows(path: Path) -> list[dict[str, str]]:
-    with path.open("r", encoding="utf-8-sig", newline="") as f:
-        return [{(k or "").strip(): (v or "").strip() for k, v in row.items()}
-                for row in csv.DictReader(f)]
+class DataError(Exception):
+    """Input file missing or malformed; message is safe to show to the user."""
 
 
-def load_expected_cod(path: Path = DEFAULT_EXPECTED_PATH) -> dict[str, tuple[str, float]]:
+EXPECTED_COLS = ["shipment_id", "rider_id", "expected_amount"]
+COLLECTION_COLS = ["rider_id", "shipment_id", "amount", "mode", "collected_at"]
+BLANK = "(BLANK)"
+
+_TIME_FORMATS = ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+                 "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M")
+
+
+def _time_key(text: str):
+    """Sortable key: real datetimes first (chronological), unparseable text after."""
+    for fmt in _TIME_FORMATS:
+        try:
+            return (0, datetime.strptime(text, fmt), "")
+        except ValueError:
+            pass
+    return (1, datetime.min, text)
+
+
+def _read_rows(path: Path, required: list[str]) -> list[dict[str, str]]:
+    try:
+        f = path.open("r", encoding="utf-8-sig", newline="")
+    except OSError:
+        raise DataError(f"Cannot open data file: {path.name}")
+    with f:
+        reader = csv.DictReader(f)
+        headers = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
+        missing = [c for c in required if c not in headers]
+        if missing:
+            raise DataError(f"{path.name} is missing column(s): {', '.join(missing)}")
+        return [{(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+                for row in reader]
+
+
+def load_expected_cod(path: Path = DEFAULT_EXPECTED_PATH,
+                      warnings: list[str] | None = None) -> dict[str, tuple[str, float]]:
     """Return mapping: shipment_id -> (rider_id, expected_amount)."""
+    warn = warnings if warnings is not None else []
     expected: dict[str, tuple[str, float]] = {}
-    for row in _read_rows(path):
+    for n, row in enumerate(_read_rows(path, EXPECTED_COLS), start=2):
+        sid, rid = row["shipment_id"].upper(), row["rider_id"].upper()
+        if not sid or not rid:
+            warn.append(f"{path.name} line {n}: blank shipment_id or rider_id; row ignored")
+            continue
         amount = parse_amount(row["expected_amount"])
-        expected[row["shipment_id"].upper()] = (row["rider_id"].upper(), amount or 0.0)
+        if amount is None or amount < 0:
+            warn.append(f"{path.name} line {n}: {sid} has bad expected_amount "
+                        f"'{row['expected_amount']}'; treated as 0")
+            amount = 0.0
+        if sid in expected:
+            warn.append(f"{path.name} line {n}: {sid} appears more than once; "
+                        f"last row (rider {rid}, {amount:g}) is used")
+        expected[sid] = (rid, amount)
     return expected
 
 
 def load_collections(path: Path = DEFAULT_COLLECTIONS_PATH) -> list[CollectionRecord]:
     return [
         CollectionRecord(
-            rider_id=row["rider_id"].upper(),
-            shipment_id=row["shipment_id"].upper(),
+            rider_id=row["rider_id"].upper() or BLANK,
+            shipment_id=row["shipment_id"].upper() or BLANK,
             amount=parse_amount(row["amount"]),
             mode=row["mode"].upper(),
             collected_at=row["collected_at"],
             raw_amount=row["amount"],
         )
-        for row in _read_rows(path)
+        for row in _read_rows(path, COLLECTION_COLS)
     ]
 
 
@@ -139,7 +184,7 @@ def reconcile_data(
     accepted: dict[str, float] = {}  # shipment_id -> amount counted for its owner
 
     # Earliest first so the earliest valid entry is the one that counts.
-    for rec in sorted(collections, key=lambda c: c.collected_at):
+    for rec in sorted(collections, key=lambda c: _time_key(c.collected_at)):
         rid, sid, amt = rec.rider_id, rec.shipment_id, rec.amount
         ctx = f"{rec.mode} at {rec.collected_at}"
         r = report(rid)
@@ -148,8 +193,13 @@ def reconcile_data(
             flag(rid, sid, INVALID_AMOUNT, None, None, 0.0,
                  f"Unreadable amount '{rec.raw_amount}' ({ctx}); not counted")
         elif amt < 0:
+            extra = ""
+            if sid not in expected:
+                extra = "; shipment also not in expected COD list"
+            elif expected[sid][0] != rid:
+                extra = f"; shipment also assigned to {expected[sid][0]}, not {rid}"
             flag(rid, sid, NEGATIVE_AMOUNT, None, amt, 0.0,
-                 f"Negative amount {amt:g} ({ctx}); not counted")
+                 f"Negative amount {amt:g} ({ctx}); not counted as cash{extra}")
         elif sid not in expected:
             r.uncounted_amount += amt
             flag(rid, sid, UNKNOWN_SHIPMENT, None, amt, 0.0,
@@ -190,11 +240,20 @@ def reconcile_data(
     return [reports[k] for k in sorted(reports)]
 
 
+def reconcile_with_warnings(
+    expected_path: Path = DEFAULT_EXPECTED_PATH,
+    collections_path: Path = DEFAULT_COLLECTIONS_PATH,
+) -> tuple[list[RiderReport], list[str]]:
+    warnings: list[str] = []
+    expected = load_expected_cod(expected_path, warnings)
+    return reconcile_data(expected, load_collections(collections_path)), warnings
+
+
 def reconcile(
     expected_path: Path = DEFAULT_EXPECTED_PATH,
     collections_path: Path = DEFAULT_COLLECTIONS_PATH,
 ) -> list[RiderReport]:
-    return reconcile_data(load_expected_cod(expected_path), load_collections(collections_path))
+    return reconcile_with_warnings(expected_path, collections_path)[0]
 
 
 if __name__ == "__main__":
